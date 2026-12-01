@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: vm-run [--cpus N] [--memory MiB] [--disk GiB] [--timeout SECONDS] DIR -- COMMAND...
+
+Boots a throwaway Ubuntu VM with QEMU/KVM, shares DIR at /job read-write,
+runs COMMAND there as root, and exits with COMMAND's status.
+
+Defaults: --cpus nproc, --memory 6144, --disk 20, --timeout 3000.
+Requires /dev/kvm.
+EOF
+  exit 2
+}
+
+cpus=$(nproc)
+memory=6144
+disk=20
+timeout_s=3000
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cpus)
+      [ "$#" -ge 2 ] || usage
+      cpus=$2
+      shift 2
+      ;;
+    --memory)
+      [ "$#" -ge 2 ] || usage
+      memory=$2
+      shift 2
+      ;;
+    --disk)
+      [ "$#" -ge 2 ] || usage
+      disk=$2
+      shift 2
+      ;;
+    --timeout)
+      [ "$#" -ge 2 ] || usage
+      timeout_s=$2
+      shift 2
+      ;;
+    --)
+      usage
+      ;;
+    -*)
+      echo "vm-run: unknown option: $1" >&2
+      usage
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+[ "$#" -ge 1 ] || usage
+DIR=$1
+shift
+[ "${1:-}" = "--" ] || usage
+shift
+[ "$#" -ge 1 ] || usage
+
+for value in "$cpus" "$memory" "$disk" "$timeout_s"; do
+  case "$value" in
+    '' | *[!0-9]*)
+      echo "vm-run: expected a non-negative integer, got: $value" >&2
+      exit 2
+      ;;
+  esac
+done
+
+[ -d "$DIR" ] || {
+  echo "vm-run: not a directory: $DIR" >&2
+  exit 2
+}
+DIR=$(cd "$DIR" && pwd -P)
+
+if [ ! -e /dev/kvm ]; then
+  echo "vm-run: /dev/kvm is missing; a KVM-capable host is required" >&2
+  exit 1
+fi
+if ! ( exec 3<>/dev/kvm ) 2>/dev/null; then
+  echo "vm-run: /dev/kvm exists but cannot be opened for read/write" >&2
+  exit 1
+fi
+
+base=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
+work=$(mktemp -d "$base/vm-run.XXXXXX")
+
+qemu_pid=""
+cleanup() {
+  if [ -n "$qemu_pid" ] && kill -0 "$qemu_pid" 2>/dev/null; then
+    kill -TERM "$qemu_pid" 2>/dev/null || true
+    wait "$qemu_pid" 2>/dev/null || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Ignore any stale status from an earlier run.
+rm -f "$DIR/.vm-exit"
+
+# qcow2 overlay on the read-only base image, grown to the requested size.
+qemu-img create -f qcow2 -b /opt/vm/base.img -F qcow2 \
+  "$work/disk.qcow2" "${disk}G" >/dev/null
+
+# Quote each argument so the command can be reconstructed inside the guest
+# without word splitting or injection, then quote the whole command line so
+# bash -c receives it as one argument.
+cmd_q=""
+for arg in "$@"; do
+  cmd_q+="$(printf '%q' "$arg") "
+done
+cmd_quoted=$(printf '%q' "$cmd_q")
+
+{
+  printf 'instance-id: vm-run-%s\n' "$$"
+  printf 'local-hostname: vm-run\n'
+} >"$work/meta-data"
+
+# cmd_quoted is already shell-quoted (each argument via printf %q); it is
+# written verbatim so the guest shell parses it as a single command line.
+{
+  cat <<'EOF'
+#!/bin/bash
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+exec >/dev/console 2>&1
+modprobe 9p 2>/dev/null || true
+modprobe 9pnet_virtio 2>/dev/null || true
+mkdir -p /job
+if ! mount -t 9p -o trans=virtio,version=9p2000.L job /job; then
+  echo "vm-run: failed to mount the 9p share at /job"
+  poweroff -f
+  exit 1
+fi
+cd /job || exit 1
+EOF
+  printf 'bash -c %s\n' "$cmd_quoted"
+  cat <<'EOF'
+rc=$?
+printf '%s\n' "$rc" > /job/.vm-exit
+sync
+poweroff -f
+EOF
+} >"$work/user-data"
+
+cloud-localds "$work/seed.iso" "$work/user-data" "$work/meta-data"
+
+timeout --signal=TERM --kill-after=10 "$timeout_s" \
+  qemu-system-x86_64 \
+  -enable-kvm \
+  -cpu host \
+  -smp "$cpus" \
+  -m "$memory" \
+  -nographic \
+  -no-reboot \
+  -nodefaults \
+  -serial stdio \
+  -monitor none \
+  -drive "file=$work/disk.qcow2,if=virtio,format=qcow2" \
+  -drive "file=$work/seed.iso,if=virtio,format=raw,readonly=on" \
+  -virtfs "local,path=$DIR,mount_tag=job,security_model=none" \
+  -nic user,model=virtio-net-pci \
+  </dev/null &
+qemu_pid=$!
+
+if wait "$qemu_pid"; then
+  qemu_rc=0
+else
+  qemu_rc=$?
+fi
+qemu_pid=""
+
+if [ -f "$DIR/.vm-exit" ]; then
+  status=$(cat "$DIR/.vm-exit" 2>/dev/null || true)
+  rm -f "$DIR/.vm-exit"
+  case "$status" in
+    '' | *[!0-9]*)
+      echo "vm-run: VM wrote an invalid exit status: '$status'" >&2
+      exit 125
+      ;;
+  esac
+  exit "$status"
+fi
+
+if [ "$qemu_rc" -eq 124 ] || [ "$qemu_rc" -eq 137 ]; then
+  echo "vm-run: timed out after ${timeout_s}s" >&2
+  exit 125
+fi
+
+echo "vm-run: VM exited (qemu status $qemu_rc) without writing $DIR/.vm-exit" >&2
+exit 125
