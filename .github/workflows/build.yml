@@ -10,8 +10,11 @@ permissions:
 
 jobs:
   test:
-    name: Build and test
+    name: Build, test and (on main) push the same image
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -21,33 +24,14 @@ jobs:
       - name: Test image
         run: ./test.sh trial-runner:ci
 
-  push:
-    name: Push image
-    needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build image
-        run: |
-          docker build \
-            -t "ghcr.io/nuhk-dev/trial-runner:main" \
-            -t "ghcr.io/nuhk-dev/trial-runner:sha-${GITHUB_SHA::7}" \
-            .
-
-      - name: Log in to GHCR
+      - name: Push the tested image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-
-      - name: Push image
         run: |
-          docker push ghcr.io/nuhk-dev/trial-runner:main
-          docker push "ghcr.io/nuhk-dev/trial-runner:sha-${GITHUB_SHA::7}"
-
-      - name: Print pushed digest
-        run: docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/nuhk-dev/trial-runner:main
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          for tag in main "sha-${GITHUB_SHA::7}"; do
+            docker tag trial-runner:ci "ghcr.io/nuhk-dev/trial-runner:$tag"
+            docker push "ghcr.io/nuhk-dev/trial-runner:$tag"
+          done
+          docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/nuhk-dev/trial-runner:main
